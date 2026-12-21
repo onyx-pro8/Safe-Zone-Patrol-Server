@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.core.h3_utils import has_h3_overlap, validate_h3_cell
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_optional_current_user
 from app.crud import owner as owner_crud
 from app.crud import zone as zone_crud
 from app.database import get_db
@@ -1823,9 +1823,13 @@ class CommunalJoinResponse(BaseModel):
     welcome_message: Optional[str] = None
 
 
-def _communal_welcome_text(db: Session, owner: Owner, reference_id: str) -> str:
+def _communal_welcome_text(db: Session, owner: Owner | None, reference_id: str) -> str:
+    """The community's welcome for ``owner``; without a name for a visitor (``None``)."""
     from app.models import CommunalIdRegistry
-    from app.services.member_join_welcome_service import render_member_join_welcome
+    from app.services.member_join_welcome_service import (
+        render_member_join_welcome,
+        render_visitor_welcome,
+    )
 
     row = (
         db.query(CommunalIdRegistry)
@@ -1841,6 +1845,8 @@ def _communal_welcome_text(db: Session, owner: Owner, reference_id: str) -> str:
             configured = (getattr(creator, "member_join_welcome", None) or "").strip()
             template = configured or None
             network = (getattr(creator, "zone_id", None) or "").strip() or reference_id
+    if owner is None:
+        return render_visitor_welcome(network_name=network, template=template)
     text = render_member_join_welcome(owner, network_name=network, template=template)
     broadcast = (getattr(owner, "broadcast_name", None) or "").strip()
     legal = f"{getattr(owner, 'first_name', '') or ''} {getattr(owner, 'last_name', '') or ''}".strip()
@@ -1980,21 +1986,25 @@ class CommunalWelcomeResponse(BaseModel):
         "text the join returns. The website shows it to someone who has picked "
         "the community but not joined it yet. `joined` says whether the account "
         "belongs to it. `welcome_message` is null when the Communal ID is not "
-        "registered."
+        "registered. Sign-in is optional: a visitor who is not signed in gets "
+        "the message without a name (\"you can join\" for \"{member_name} has "
+        "joined\", \"neighbour\" for other names) and `joined` false."
     ),
 )
 async def communal_id_welcome(
     reference_id: str = Path(..., min_length=3, max_length=32),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
     from app.services.communal_zone_service import owner_has_joined_communal
 
-    owner = owner_crud.get_owner(db, current_user["user_id"])
-    if not owner:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner not found")
+    owner = None
+    if current_user is not None:
+        owner = owner_crud.get_owner(db, current_user["user_id"])
+        if not owner:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner not found")
     normalized = normalize_reference_id(reference_id)
-    joined = owner_has_joined_communal(db, owner, normalized)
+    joined = owner is not None and owner_has_joined_communal(db, owner, normalized)
     if not registry_communal_id_taken(db, normalized):
         return CommunalWelcomeResponse(communal_id=normalized, joined=joined)
     return CommunalWelcomeResponse(

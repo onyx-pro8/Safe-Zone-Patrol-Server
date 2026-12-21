@@ -114,6 +114,19 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials | None = De
     return {"user_id": uid}
 
 
+async def get_optional_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+) -> dict | None:
+    """Like ``get_current_user``, but ``None`` when no token is sent.
+
+    For routes that also serve visitors who are not signed in. A token that is
+    sent is still checked: an invalid or expired one is refused with 401.
+    """
+    if credentials is None:
+        return None
+    return await get_current_user(credentials)
+
+
 def decode_guest_access_bearer(credentials: HTTPAuthorizationCredentials | None) -> dict:
     """Parse **`Authorization: Bearer`** guest JWT from **`POST /api/access/guest-session`** (`token_use` **guest_access**).
 

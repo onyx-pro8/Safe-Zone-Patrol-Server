@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from sqlalchemy.orm import Session
 
 from app.models import Owner
@@ -29,6 +31,45 @@ def render_member_join_welcome(
         .replace("{network_name}", network)
         .replace("{network name}", network)
     )
+
+
+# A visitor who is not signed in has no name, and has not joined.
+VISITOR_NAME = "neighbour"
+_NAME_PLACEHOLDER = r"\{(?:member_name|member name|first_name|last_name)\}"
+# One name, or names side by side such as "{first_name} {last_name}".
+_VISITOR_NAMES = re.compile(_NAME_PLACEHOLDER + r"(?:[ \t]+" + _NAME_PLACEHOLDER + r")*")
+# "{member_name} has joined", as in the default message.
+_VISITOR_JOINED = re.compile(
+    _VISITOR_NAMES.pattern + r"[ \t]+(?:has[ \t]+)?(?:just[ \t]+|now[ \t]+)?joined\b"
+)
+
+
+def _sentence_start(text: str, index: int) -> bool:
+    before = text[:index].rstrip(" \t")
+    return not before or before[-1] in ".!?\n"
+
+
+def _visitor_words(words: str):
+    def replace(match: re.Match[str]) -> str:
+        if _sentence_start(match.string, match.start()):
+            return words[:1].upper() + words[1:]
+        return words
+
+    return replace
+
+
+def render_visitor_welcome(*, network_name: str, template: str | None = None) -> str:
+    """The welcome template for a visitor who is not signed in.
+
+    "{member_name} has joined" becomes "you can join", and any other name
+    becomes "neighbour", so "Welcome! {member_name} has joined the
+    {network_name}." reads "Welcome! You can join the Maple Watch."
+    """
+    raw = (template or "").strip() or DEFAULT_MEMBER_JOIN_WELCOME
+    network = (network_name or "").strip() or "network"
+    text = _VISITOR_JOINED.sub(_visitor_words("you can join"), raw)
+    text = _VISITOR_NAMES.sub(_visitor_words(VISITOR_NAME), text)
+    return text.replace("{network_name}", network).replace("{network name}", network)
 
 
 def _resolve_account_admin(db: Session, new_owner: Owner) -> Owner | None:

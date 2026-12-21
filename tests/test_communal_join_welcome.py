@@ -14,6 +14,7 @@ from app.database import Base, get_db
 from app.main import app
 from app.models import CommunalIdRegistry, Owner
 from app.models.owner import OwnerRole
+from app.services.member_join_welcome_service import render_visitor_welcome
 
 
 @pytest.fixture
@@ -141,3 +142,57 @@ async def test_welcome_can_be_read_before_joining_and_after(db):
     assert after.json() == {"communal_id": "COMM-TWO", "joined": True, "welcome_message": welcome}
     assert left.json() == {"communal_id": "COMM-TWO", "joined": False, "welcome_message": welcome}
     assert unknown.json() == {"communal_id": "NO-SUCH-ID", "joined": False, "welcome_message": None}
+
+
+@pytest.mark.asyncio
+async def test_visitor_who_is_not_signed_in_gets_the_welcome_without_a_name(db):
+    _communities(db)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        custom = await client.get("/zones/communal-ids/COMM-ONE/welcome")
+        default = await client.get("/zones/communal-ids/comm-two/welcome")
+        unknown = await client.get("/zones/communal-ids/NO-SUCH-ID/welcome")
+        bad_token = await client.get(
+            "/zones/communal-ids/COMM-TWO/welcome",
+            headers={"Authorization": "Bearer not-a-real-token"},
+        )
+
+    assert custom.status_code == 200, custom.text
+    assert custom.json() == {
+        "communal_id": "COMM-ONE",
+        "joined": False,
+        "welcome_message": "Hello neighbour, welcome to NET-ONE!",
+    }
+    assert default.json() == {
+        "communal_id": "COMM-TWO",
+        "joined": False,
+        "welcome_message": "Welcome! You can join the NET-TWO.",
+    }
+    assert unknown.json() == {"communal_id": "NO-SUCH-ID", "joined": False, "welcome_message": None}
+    # A token that is sent is still checked.
+    assert bad_token.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        (None, "Welcome! You can join the Maple Watch."),
+        ("  ", "Welcome! You can join the Maple Watch."),
+        (
+            "Hi {first_name} {last_name}, glad you found {network_name}.",
+            "Hi neighbour, glad you found Maple Watch.",
+        ),
+        ("{first_name}, read the rules first.", "Neighbour, read the rules first."),
+        (
+            "Welcome! {member name} has just joined the Maple St. patrol. Say hi.",
+            "Welcome! You can join the Maple St. patrol. Say hi.",
+        ),
+        (
+            "{first_name} {last_name} joined us.\n{member_name}: keep an eye out.",
+            "You can join us.\nNeighbour: keep an eye out.",
+        ),
+        ("Welcome to {network name}, {last_name}!", "Welcome to Maple Watch, neighbour!"),
+    ],
+)
+def test_visitor_welcome_leaves_out_the_name(template, expected):
+    assert render_visitor_welcome(network_name="Maple Watch", template=template) == expected

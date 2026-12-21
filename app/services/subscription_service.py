@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from calendar import monthrange
 from datetime import datetime, timezone
 from typing import Any
@@ -690,6 +691,115 @@ def _session_get(session_obj: Any, key: str, default: Any = None) -> Any:
     return default if value is None else value
 
 
+# Stripe amounts are in the currency's smallest unit; these currencies have no cents.
+_ZERO_DECIMAL_CURRENCIES = frozenset(
+    "BIF CLP DJF GNF JPY KMF KRW MGA PYG RWF UGX VND VUV XAF XOF XPF".split()
+)
+_CURRENCY_SYMBOLS = {"USD": "$", "CAD": "$", "AUD": "$", "NZD": "$", "EUR": "€", "GBP": "£"}
+
+
+def _invoice_money(amount: Any, currency: Any) -> str:
+    code = str(currency or "").strip().upper()
+    try:
+        minor = int(amount or 0)
+    except (TypeError, ValueError):
+        minor = 0
+    value = f"{minor:,}" if code in _ZERO_DECIMAL_CURRENCIES else f"{minor / 100:,.2f}"
+    return f"{_CURRENCY_SYMBOLS.get(code, '')}{value} {code}".strip()
+
+
+def _invoice_day(timestamp: Any) -> str:
+    if not timestamp:
+        return ""
+    try:
+        moment = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+    return f"{moment:%B} {moment.day}, {moment.year}"
+
+
+def _invoice_period(invoice: Any) -> str:
+    """The first line's service period, e.g. "December 21, 2026 to January 21, 2027"."""
+    lines = _session_get(_session_get(invoice, "lines"), "data") or []
+    period = _session_get(lines[0], "period") if len(lines) else None
+    start = _invoice_day(_session_get(period, "start"))
+    end = _invoice_day(_session_get(period, "end"))
+    return f"{start} to {end}" if start and end else ""
+
+
+def email_checkout_invoice(
+    *,
+    to_email: str,
+    first_name: str,
+    plan_key: str,
+    billing_interval: str,
+    invoice: Any,
+    subscription_id: str,
+) -> dict[str, Any] | None:
+    """Email the account holder the invoice Stripe made for a plan bought through Checkout.
+
+    ``invoice`` is the Checkout session's invoice (its id, or the invoice
+    itself). Without one, the subscription's latest invoice is used.
+    """
+    email = str(to_email or "").strip()
+    if not email:
+        return None
+    stripe = _stripe_client()
+    if not invoice and subscription_id:
+        subscription = stripe.Subscription.retrieve(str(subscription_id))
+        invoice = _session_get(subscription, "latest_invoice")
+    if not invoice:
+        logger.warning("Stripe has no invoice for subscription %s; no invoice email sent", subscription_id)
+        return None
+    if isinstance(invoice, str):
+        invoice = stripe.Invoice.retrieve(invoice)
+
+    from app.services.email_service import send_subscription_invoice_email
+
+    paid = str(_session_get(invoice, "status") or "") == "paid"
+    plan = PLAN_CATALOG.get(plan_key)
+    number = str(_session_get(invoice, "number") or "")
+    paid_at = _session_get(_session_get(invoice, "status_transitions"), "paid_at")
+    return send_subscription_invoice_email(
+        to_email=email,
+        first_name=first_name,
+        plan_label=plan.label if plan else public_account_type_label(plan_key),
+        billing_label="billed yearly" if billing_interval == "annual" else "billed monthly",
+        number=number,
+        issued_on=_invoice_day(paid_at or _session_get(invoice, "created")),
+        amount=_invoice_money(
+            _session_get(invoice, "amount_paid" if paid else "amount_due"),
+            _session_get(invoice, "currency"),
+        ),
+        paid=paid,
+        period=_invoice_period(invoice),
+        invoice_url=str(_session_get(invoice, "hosted_invoice_url") or ""),
+        pdf_url=str(_session_get(invoice, "invoice_pdf") or ""),
+        idempotency_key=f"szp-invoice-{_session_get(invoice, 'id') or number or subscription_id}",
+    )
+
+
+def _email_checkout_invoice_in_background(**details: Any) -> threading.Thread:
+    """Send the invoice without slowing down or failing the upgrade that just succeeded."""
+
+    def run() -> None:
+        try:
+            result = email_checkout_invoice(**details)
+        except Exception:
+            logger.exception("Invoice email failed for subscription %s", details.get("subscription_id"))
+            return
+        if result and not result.get("sent") and result.get("delivery") != "logged":
+            logger.warning(
+                "Invoice email was not delivered to %s (%s)",
+                details.get("to_email"),
+                result.get("reason"),
+            )
+
+    thread = threading.Thread(target=run, name="checkout-invoice-email", daemon=True)
+    thread.start()
+    return thread
+
+
 def apply_checkout_completed(db: Session, session_obj: Any) -> Owner | None:
     """Persist subscription + upgrade owner account_type/role. Returns owner or None."""
     metadata = _session_get(session_obj, "metadata") or {}
@@ -716,6 +826,8 @@ def apply_checkout_completed(db: Session, session_obj: Any) -> Owner | None:
     previous_interval = sub.billing_interval
     customer = _session_get(session_obj, "customer")
     subscription_id = _session_get(session_obj, "subscription")
+    # The webhook and the return page can both apply one checkout: only the first emails the invoice.
+    new_subscription = bool(subscription_id) and str(subscription_id) != str(sub.stripe_subscription_id or "")
     if customer:
         sub.stripe_customer_id = str(customer)
     if subscription_id:
@@ -737,6 +849,15 @@ def apply_checkout_completed(db: Session, session_obj: Any) -> Owner | None:
             ("Billing", previous_interval, interval),
         ],
     )
+    if new_subscription:
+        _email_checkout_invoice_in_background(
+            to_email=root.email,
+            first_name=root.first_name or "",
+            plan_key=plan_key,
+            billing_interval=interval,
+            invoice=_session_get(session_obj, "invoice"),
+            subscription_id=str(subscription_id),
+        )
     logger.info(
         "Applied Stripe checkout for owner=%s plan_key=%s account_type=%s role=%s",
         root.id,

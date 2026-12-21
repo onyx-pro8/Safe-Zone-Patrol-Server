@@ -184,8 +184,13 @@ def _send_resend_email(
     html: str,
     code: str,
     log_label: str,
+    idempotency_key: str = "",
 ) -> dict[str, Any]:
-    """Deliver one code email. Logs the code when Resend is not configured."""
+    """Deliver one code email. Logs the code when Resend is not configured.
+
+    Resend sends a message only once for one ``idempotency_key`` within 24
+    hours, so two callers that send the same email do not send it twice.
+    """
     from_addr = (settings.RESEND_FROM_EMAIL or "").strip() or "Safe Zone Patrol <onboarding@resend.dev>"
     api_key = (settings.RESEND_API_KEY or "").strip()
     if not api_key:
@@ -208,15 +213,19 @@ def _send_resend_email(
             "reason": "Resend is not configured (set RESEND_API_KEY and RESEND_FROM_EMAIL)",
         }
 
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key[:256]
+
     try:
         import httpx
 
         response = httpx.post(
             "https://api.resend.com/emails",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             json={
                 "from": from_addr,
                 "to": [to_email],
@@ -384,6 +393,98 @@ def send_settings_change_email(
         html=html,
         code="",
         log_label="settings change",
+    )
+
+
+def send_subscription_invoice_email(
+    *,
+    to_email: str,
+    first_name: str,
+    plan_label: str,
+    billing_label: str,
+    number: str,
+    issued_on: str,
+    amount: str,
+    paid: bool,
+    period: str,
+    invoice_url: str,
+    pdf_url: str,
+    idempotency_key: str = "",
+) -> dict[str, Any]:
+    """Email the account holder the invoice for the plan they just bought."""
+    name = (first_name or "").strip() or "there"
+    plan = f"{plan_label}, {billing_label}" if billing_label else plan_label
+    rows = [
+        (label, value)
+        for label, value in (
+            ("Invoice number", number),
+            ("Date", issued_on),
+            ("Plan", plan),
+            ("Billing period", period),
+            ("Amount paid" if paid else "Amount due", amount),
+        )
+        if value
+    ]
+    links = [
+        (label, url)
+        for label, url in (
+            ("View your invoice", invoice_url),
+            ("Download the PDF", pdf_url),
+        )
+        if url
+    ]
+    support = (settings.SUPPORT_CONTACT_EMAIL or "").strip()
+    footer = "Keep this email for your records."
+    if support:
+        footer += f" Questions about this invoice? Contact {support}."
+
+    sections = [
+        f"Hello {name},",
+        f"Thank you for upgrading to {plan_label}. Here is your invoice.",
+        "\n".join(f"{label}: {value}" for label, value in rows),
+        "\n".join(f"{label}: {url}" for label, url in links),
+        footer,
+    ]
+    plain = "\n\n".join(section for section in sections if section) + "\n"
+
+    cell = "padding:8px 0;border-bottom:1px solid #334155;"
+    html_rows = "".join(
+        f'<tr><td style="{cell}color:#94a3b8;">{html.escape(label)}</td>'
+        f'<td align="right" style="{cell}">{html.escape(value)}</td></tr>'
+        for label, value in rows
+    )
+    button = "display:inline-block;text-decoration:none;font-weight:600;padding:10px 16px;border-radius:6px;margin:0 8px 8px 0;"
+    html_links = "".join(
+        f'<a href="{html.escape(url, quote=True)}" style="{button}'
+        + ("background:#00E5D1;color:#0B0E11;" if index == 0 else "border:1px solid #00E5D1;color:#00E5D1;")
+        + f'">{html.escape(label)}</a>'
+        for index, (label, url) in enumerate(links)
+    )
+    if html_links:
+        html_links = f'<p style="margin:0 0 8px;">{html_links}</p>'
+    body_html = f"""<!DOCTYPE html>
+<html lang="en">
+<body style="font-family:system-ui,sans-serif;background:#0B0E11;color:#e2e8f0;padding:24px;">
+  <div style="max-width:560px;margin:0 auto;background:#151a20;border:1px solid #334155;border-radius:8px;padding:24px;">
+    <h1 style="color:#00E5D1;font-size:20px;margin:0 0 12px;">Your invoice</h1>
+    <p style="margin:0 0 12px;">Hello {html.escape(name)},</p>
+    <p style="color:#94a3b8;margin:0 0 16px;">Thank you for upgrading to {html.escape(plan_label)}. Here is your invoice.</p>
+    <table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;font-size:14px;margin:0 0 20px;">
+      <tbody>{html_rows}</tbody>
+    </table>
+    {html_links}
+    <p style="color:#94a3b8;font-size:14px;margin:8px 0 0;">{html.escape(footer)}</p>
+  </div>
+</body>
+</html>"""
+    return _send_resend_email(
+        to_email=to_email,
+        subject=f"Your Safe Zone Patrol invoice {number}".strip(),
+        plain=plain,
+        html=body_html,
+        code="",
+        log_label="subscription invoice",
+        idempotency_key=idempotency_key,
     )
 
 

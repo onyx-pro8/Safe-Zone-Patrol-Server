@@ -1540,13 +1540,27 @@ async def generate_zone_reference(
     response_model=list[CommunalIdListItem],
     summary="List public Communal IDs (no auth)",
     description=(
-        "Unauthenticated list of registered Communal IDs for Individual signup. "
-        "Only IDs that already have at least one attached zone are returned."
+        "Unauthenticated list of registered Communal IDs. By default only IDs "
+        "that already have at least one attached zone are returned, because "
+        "Individual signup needs a zone under the ID. With `include_empty=true` "
+        "every registered ID is returned, as the signed-in list does: the "
+        "website's community page uses it so visitors who are not signed in "
+        "see every community."
     ),
 )
-async def list_communal_ids_public(db: Session = Depends(get_db)):
+async def list_communal_ids_public(
+    include_empty: bool = Query(
+        False,
+        description="Also return Communal IDs that have no zones attached yet.",
+    ),
+    db: Session = Depends(get_db),
+):
     rows = list_public_communal_ids(db, None)
-    usable = [row for row in rows if int(row.get("zone_count") or 0) > 0]
+    usable = (
+        rows
+        if include_empty
+        else [row for row in rows if int(row.get("zone_count") or 0) > 0]
+    )
     return [CommunalIdListItem.model_validate(row) for row in usable]
 
 

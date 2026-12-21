@@ -1974,11 +1974,13 @@ class CommunalWelcomeResponse(BaseModel):
 @router.get(
     "/communal-ids/{reference_id}/welcome",
     response_model=CommunalWelcomeResponse,
-    summary="The welcome message of a joined Communal ID",
+    summary="The welcome message of a Communal ID",
     description=(
-        "The same welcome message the join returned, so the website can show it "
-        "each time the account picks this community, on any device. "
-        "`welcome_message` is null when the account has not joined it."
+        "The welcome message this account gets from the community, the same "
+        "text the join returns. The website shows it to someone who has picked "
+        "the community but not joined it yet. `joined` says whether the account "
+        "belongs to it. `welcome_message` is null when the Communal ID is not "
+        "registered."
     ),
 )
 async def communal_id_welcome(
@@ -1992,11 +1994,12 @@ async def communal_id_welcome(
     if not owner:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner not found")
     normalized = normalize_reference_id(reference_id)
-    if not owner_has_joined_communal(db, owner, normalized):
-        return CommunalWelcomeResponse(communal_id=normalized, joined=False)
+    joined = owner_has_joined_communal(db, owner, normalized)
+    if not registry_communal_id_taken(db, normalized):
+        return CommunalWelcomeResponse(communal_id=normalized, joined=joined)
     return CommunalWelcomeResponse(
         communal_id=normalized,
-        joined=True,
+        joined=joined,
         welcome_message=_communal_welcome_text(db, owner, normalized),
     )
 

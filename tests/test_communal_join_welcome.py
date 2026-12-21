@@ -121,10 +121,11 @@ async def test_welcome_uses_broadcast_name(db):
 
 
 @pytest.mark.asyncio
-async def test_welcome_can_be_read_again_for_a_joined_community(db):
+async def test_welcome_can_be_read_before_joining_and_after(db):
     _communities(db)
     joiner = _owner(db, first="Joiner", zone_id="NET-SOLO")
     headers = {"Authorization": f"Bearer {create_access_token({'sub': str(joiner.id)})}"}
+    welcome = "Welcome! Joiner Test has joined the NET-TWO."
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         before = await client.get("/zones/communal-ids/COMM-TWO/welcome", headers=headers)
@@ -132,12 +133,11 @@ async def test_welcome_can_be_read_again_for_a_joined_community(db):
         after = await client.get("/zones/communal-ids/comm-two/welcome", headers=headers)
         await client.post("/zones/communal-ids/COMM-TWO/leave", headers=headers)
         left = await client.get("/zones/communal-ids/COMM-TWO/welcome", headers=headers)
+        unknown = await client.get("/zones/communal-ids/NO-SUCH-ID/welcome", headers=headers)
 
+    # The website shows the welcome to someone who has picked the community but not joined it.
     assert before.status_code == 200, before.text
-    assert before.json() == {"communal_id": "COMM-TWO", "joined": False, "welcome_message": None}
-    assert after.json() == {
-        "communal_id": "COMM-TWO",
-        "joined": True,
-        "welcome_message": "Welcome! Joiner Test has joined the NET-TWO.",
-    }
-    assert left.json()["welcome_message"] is None
+    assert before.json() == {"communal_id": "COMM-TWO", "joined": False, "welcome_message": welcome}
+    assert after.json() == {"communal_id": "COMM-TWO", "joined": True, "welcome_message": welcome}
+    assert left.json() == {"communal_id": "COMM-TWO", "joined": False, "welcome_message": welcome}
+    assert unknown.json() == {"communal_id": "NO-SUCH-ID", "joined": False, "welcome_message": None}
